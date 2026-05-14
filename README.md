@@ -134,6 +134,10 @@ docker run --rm -p 3000:3000 \\
 
 Remember to expose `3000` through your tunnel or reverse proxy so OpenAI can reach `/openai/webhook`.
 
+## Push to AWS ECR
+
+Using the `upload-to-ecr.sh` script after running the `docker build` command.
+
 ## Next steps
 
 - Wire in OpenAI tool handlers that call back into Twilio Programmable SIP for warm transfers.
