@@ -88,6 +88,23 @@ OpenAI terminates the RTP/audio path. Our code only needs to:
   - `POST /twilio/outbound/status`
   Twilio posts `CallSid` + `CallStatus`, and the server forwards status transitions (`launch.queued`, `launch.ringing`, `launch.answered`, `launch.completed`/`launch.failed`) to Cloudflare ingest.
 
+## Deployment topology
+
+The current production shape is split across three surfaces:
+
+- `src/server.js` runtime on Docker/AWS
+  - Owns the live call runtime: `/openai/webhook`, Realtime `/accept`, the per-call OpenAI WebSocket, in-memory `activeCalls`, transfer/hangup actions, and Twilio outbound origination.
+- `cf/` Cloudflare Worker + Durable Objects + D1
+  - Owns the operator/control plane: transcript persistence, call history APIs, outbound launch records, prompt template CRUD, and live transcript fan-out to the dashboard.
+- `cf-pages/` Cloudflare Pages frontend
+  - Owns the operator UI and talks to the Worker API rather than directly to the Docker service.
+
+That separation matters for future migration work:
+
+- Docker/AWS currently holds the stateful realtime call session.
+- Cloudflare Worker currently holds the durable data model and dashboard API.
+- A future Cloudflare Containers migration should move the Docker runtime without deleting the existing Worker/Pages responsibilities.
+
 ### Cloudflare Worker control proxy (for dashboard actions)
 
 If your dashboard calls the Cloudflare Worker API, configure these Worker secrets/vars so Worker can proxy actions to your ELB-hosted Docker service:
@@ -136,7 +153,64 @@ Remember to expose `3000` through your tunnel or reverse proxy so OpenAI can rea
 
 ## Push to AWS ECR
 
-Using the `upload-to-ecr.sh` script after running the `docker build` command.
+Build the image first:
+
+```bash
+docker build -t twilio-phone-agent .
+```
+
+Then push it with the checked-in helper script:
+
+```bash
+./upload_ecr.bash
+```
+
+The script:
+
+- reads your AWS account ID from STS
+- logs Docker into ECR in `us-east-2`
+- tags `twilio-phone-agent:latest`
+- pushes `latest` to the `twilio-phone-agent` repository
+
+Before running it, make sure:
+
+- `aws` CLI is authenticated against the target account
+- `docker` is running locally
+- the ECR repository already exists, or you uncomment the one-time `aws ecr create-repository ...` line in `upload_ecr.bash`
+
+## Cloudflare deployment surfaces
+
+### Worker backend (`cf/`)
+
+Deploy the Cloudflare Worker API from `cf/`:
+
+```bash
+npx --prefix cf wrangler deploy
+```
+
+Apply D1 migrations when the schema changes:
+
+```bash
+npx --prefix cf wrangler d1 migrations apply call_console
+```
+
+### Pages frontend (`cf-pages/`)
+
+Deploy the static operator UI:
+
+```bash
+npx --prefix cf wrangler pages deploy cf-pages --project-name <your-pages-project>
+```
+
+## Preparing for Cloudflare Containers
+
+If the next session is moving the Docker runtime from AWS to Cloudflare Containers, read `docs/cloudflare-containers-migration.md` first. That document captures:
+
+- the current runtime split
+- which endpoints must survive unchanged
+- which environment variables must move with the container
+- what not to migrate into the Worker
+- the minimum acceptance checklist for a first successful cutover
 
 ## Next steps
 
