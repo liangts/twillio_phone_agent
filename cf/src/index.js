@@ -1,34 +1,52 @@
-import { requireIngestAuth } from './auth.js';
+import { requireAdminAuth, requireIngestAuth } from './auth.js';
 import {
   clamp,
   createOutboundLaunch,
+  createPromptVersion,
   createPromptTemplate,
   decodeCursor,
   deletePromptTemplate,
+  ensureDefaultRoute,
+  fetchActiveCalls,
   fetchCall,
+  fetchCallEvents,
+  fetchCallerGroups,
+  fetchCallRoute,
   fetchCalls,
   fetchDefaultPromptTemplate,
   fetchOutboundLaunch,
   fetchOutboundLaunchContext,
   fetchOutboundLaunches,
+  fetchPhoneNumbers,
   fetchPromptTemplate,
   fetchPromptTemplates,
+  fetchPromptRoute,
+  fetchPromptRoutes,
+  fetchPromptVersion,
+  fetchPromptVersions,
   fetchTranscript,
+  insertCallEvent,
   insertTranscript,
   nowSeconds,
+  resolvePromptRoute,
   toInteger,
   toSeconds,
   updateOutboundLaunch,
   updatePromptTemplate,
+  upsertCallerGroup,
+  upsertPhoneNumber,
+  upsertPromptRoute,
   upsertCall
 } from './db.js';
 import { CallRoom } from './callRoom.js';
 
 const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization'
 };
+
+const DEFAULT_PROMPT =
+  'You are a helpful realtime phone agent. Answer in English first unless the caller uses another language. Take a clear message and explain that the owner will respond as soon as possible.';
 
 function jsonResponse(payload, status = 200, headers = {}) {
   return new Response(JSON.stringify(payload), {
@@ -64,10 +82,198 @@ function normalizeE164(value) {
   return trimmed;
 }
 
+function escapeXml(value = '') {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function normalizeDialableNumber(value) {
+  if (!value || typeof value !== 'string') return null;
+  const match = value.match(/\+?\d{7,15}/);
+  return match ? match[0] : null;
+}
+
+function normalizeReferTargetUri(value) {
+  if (!value || typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^tel:\+\d{8,15}$/i.test(trimmed)) return trimmed;
+  if (/^sip:[^@\s]+@[^@\s]+$/i.test(trimmed)) return trimmed;
+  const normalized = normalizeDialableNumber(trimmed);
+  if (!normalized) return null;
+  const target = `tel:${normalized.startsWith('+') ? normalized : `+${normalized}`}`;
+  return /^tel:\+\d{8,15}$/i.test(target) ? target : null;
+}
+
+function getSipHeaderValue(sipHeaders = [], headerName) {
+  if (!Array.isArray(sipHeaders) || !headerName) return null;
+  const target = headerName.toLowerCase();
+  const header = sipHeaders.find((h) => (h?.name || '').toLowerCase() === target);
+  return header?.value || null;
+}
+
+function getNumberFromHeader(value) {
+  if (typeof value !== 'string') return null;
+  const match = value.match(/\+?\d{7,15}/);
+  if (!match) return null;
+  const number = match[0];
+  return number.startsWith('+') ? number : `+${number}`;
+}
+
+function extractCallIdentity(event) {
+  const sipHeaders = event?.data?.sip_headers || [];
+  const rawFrom = getSipHeaderValue(sipHeaders, 'from');
+  const rawTo = getSipHeaderValue(sipHeaders, 'to');
+  const originalCallerHeader = getSipHeaderValue(sipHeaders, 'x-caller-number');
+  const originalCalledHeader = getSipHeaderValue(sipHeaders, 'x-called-number');
+  const rawCallId = getSipHeaderValue(sipHeaders, 'call-id');
+  const rawLaunchId = getSipHeaderValue(sipHeaders, 'x-launch-id');
+  const rawConferenceName =
+    getSipHeaderValue(sipHeaders, 'x-conferencename') || getSipHeaderValue(sipHeaders, 'x-conference-name');
+  const callerNumber =
+    normalizeE164(originalCallerHeader) ||
+    getNumberFromHeader(originalCallerHeader) ||
+    event?.data?.from?.number ||
+    normalizeE164(event?.data?.from) ||
+    getNumberFromHeader(rawFrom) ||
+    rawFrom ||
+    null;
+  const calledNumber =
+    normalizeE164(originalCalledHeader) ||
+    getNumberFromHeader(originalCalledHeader) ||
+    event?.data?.to?.number ||
+    normalizeE164(event?.data?.to) ||
+    getNumberFromHeader(rawTo) ||
+    rawTo ||
+    null;
+
+  return {
+    call_id: event?.data?.call_id,
+    openai_call_id: event?.data?.call_id,
+    sip_call_id: rawCallId || null,
+    from_uri: callerNumber,
+    to_uri: calledNumber,
+    caller_number: normalizeE164(callerNumber) || getNumberFromHeader(callerNumber) || null,
+    called_number: normalizeE164(calledNumber) || getNumberFromHeader(calledNumber) || null,
+    provider: event?.data?.provider || (event?.data?.twilio ? 'twilio' : null),
+    conference_name: rawConferenceName || event?.data?.metadata?.conference || null,
+    call_token: event?.data?.call_token || event?.data?.twilio?.call_token || event?.data?.metadata?.call_token || null,
+    launch_id: rawLaunchId || event?.data?.metadata?.launch_id || event?.data?.launch_id || null,
+    direction: rawLaunchId || event?.data?.launch_id ? 'outbound' : 'inbound'
+  };
+}
+
+function buildSipUriWithParams(baseUri, params = {}) {
+  if (!baseUri) return null;
+  const [base, existingQuery = ''] = String(baseUri).split('?');
+  const query = new URLSearchParams(existingQuery);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      query.set(key, value);
+    }
+  }
+  const suffix = query.toString();
+  return suffix ? `${base}?${suffix}` : base;
+}
+
+function buildSipDialTwiml(sipUri) {
+  return `<Response><Dial answerOnBridge="true"><Sip>${escapeXml(sipUri)}</Sip></Dial></Response>`;
+}
+
+function parseFormEncoded(text) {
+  const params = new URLSearchParams(text || '');
+  const data = {};
+  for (const [key, value] of params.entries()) {
+    data[key] = value;
+  }
+  return data;
+}
+
+function basicAuthHeader(username, password) {
+  return `Basic ${btoa(`${username}:${password}`)}`;
+}
+
+function twilioApiBase(env) {
+  return `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(env.TWILIO_ACCOUNT_SID)}`;
+}
+
+function openAiSipUri(env) {
+  if (env.OPENAI_SIP_URI) return env.OPENAI_SIP_URI;
+  const projectId = String(env.OPENAI_PROJECT_ID || '').trim();
+  if (!projectId) return null;
+  if (!/^proj_[A-Za-z0-9_-]+$/.test(projectId)) {
+    throw new Error('OPENAI_PROJECT_ID must be an OpenAI project id with a proj_ prefix');
+  }
+  return `sip:${projectId}@sip.api.openai.com;transport=tls`;
+}
+
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function verifyOpenAIWebhookSignature(body, headers, secret) {
+  if (!secret) throw new Error('OPENAI_WEBHOOK_SECRET is not configured');
+  const signatureHeader = headers.get('webhook-signature');
+  const timestamp = headers.get('webhook-timestamp');
+  const webhookId = headers.get('webhook-id');
+  if (!signatureHeader || !timestamp || !webhookId) {
+    const err = new Error('Missing OpenAI webhook signature headers');
+    err.name = 'InvalidWebhookSignatureError';
+    throw err;
+  }
+
+  const timestampSeconds = Number.parseInt(timestamp, 10);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(timestampSeconds) || Math.abs(now - timestampSeconds) > 300) {
+    const err = new Error('OpenAI webhook timestamp is outside tolerance');
+    err.name = 'InvalidWebhookSignatureError';
+    throw err;
+  }
+
+  const secretBytes = secret.startsWith('whsec_')
+    ? base64ToBytes(secret.slice('whsec_'.length))
+    : new TextEncoder().encode(secret);
+  const signedPayload = `${webhookId}.${timestamp}.${body}`;
+  const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, [
+    'verify'
+  ]);
+  const payloadBytes = new TextEncoder().encode(signedPayload);
+  const signatures = signatureHeader.split(' ').map((part) => (part.startsWith('v1,') ? part.slice(3) : part));
+
+  for (const signature of signatures) {
+    try {
+      const ok = await crypto.subtle.verify('HMAC', key, base64ToBytes(signature), payloadBytes);
+      if (ok) return;
+    } catch (_err) {
+      // Try the next signature fragment.
+    }
+  }
+
+  const err = new Error('Invalid OpenAI webhook signature');
+  err.name = 'InvalidWebhookSignatureError';
+  throw err;
+}
+
 function normalizeTemplateId(value) {
   if (!value || typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!/^[a-z0-9][a-z0-9_-]{1,63}$/i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function normalizeConfigId(value) {
+  if (!value || typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!/^[a-z0-9][a-z0-9_-]{1,95}$/i.test(trimmed)) return null;
   return trimmed;
 }
 
@@ -132,6 +338,18 @@ function mapTwilioCallStatus(status, fallbackStatus = 'queued') {
   }
 }
 
+function mapTwilioCallStatusToOutboundEvent(status = '') {
+  const lower = String(status || '').toLowerCase();
+  if (lower === 'initiated' || lower === 'queued') return 'launch.queued';
+  if (lower === 'ringing') return 'launch.ringing';
+  if (lower === 'in-progress' || lower === 'answered') return 'launch.answered';
+  if (lower === 'completed') return 'launch.completed';
+  if (lower === 'busy' || lower === 'failed' || lower === 'no-answer' || lower === 'canceled') {
+    return 'launch.failed';
+  }
+  return null;
+}
+
 async function broadcastToRoom(env, callId, payload) {
   if (!env?.CALL_ROOM || !callId) return;
   const id = env.CALL_ROOM.idFromName(callId);
@@ -154,7 +372,7 @@ function withCallIdHeader(request, callId) {
 }
 
 async function handleIngestCall(request, env) {
-  const authError = requireIngestAuth(request, env);
+  const authError = await requireIngestAuth(request, env);
   if (authError) return authError;
 
   let payload;
@@ -207,7 +425,7 @@ async function handleIngestCall(request, env) {
 }
 
 async function handleIngestTranscript(request, env) {
-  const authError = requireIngestAuth(request, env);
+  const authError = await requireIngestAuth(request, env);
   if (authError) return authError;
 
   let payload;
@@ -251,7 +469,7 @@ async function handleIngestTranscript(request, env) {
 }
 
 async function handleIngestOutbound(request, env) {
-  const authError = requireIngestAuth(request, env);
+  const authError = await requireIngestAuth(request, env);
   if (authError) return authError;
 
   let payload;
@@ -300,17 +518,37 @@ async function handleCallsList(request, env) {
   const direction = url.searchParams.get('direction');
   const limit = clamp(url.searchParams.get('limit'), 1, 200, 50);
   const cursor = decodeCursor(url.searchParams.get('cursor'));
+  const calledNumber = normalizeE164(url.searchParams.get('called_number') || '');
+  const callerNumber = normalizeE164(url.searchParams.get('caller_number') || '');
+  const routeId = normalizeConfigId(url.searchParams.get('route_id') || '');
+  const from = url.searchParams.get('from');
+  const to = url.searchParams.get('to');
 
-  const response = await fetchCalls(env, { status, direction, limit, cursor });
+  const response = await fetchCalls(env, { status, direction, limit, cursor, from, to, calledNumber, callerNumber, routeId });
   return jsonResponse(response);
 }
 
-async function handleCallDetail(callId, env) {
+async function handleActiveCalls(request, env) {
+  const url = new URL(request.url);
+  const limit = clamp(url.searchParams.get('limit'), 1, 200, 100);
+  const response = await fetchActiveCalls(env, { limit });
+  return jsonResponse({ calls: response.items, items: response.items });
+}
+
+async function handleCallDetail(callId, request, env) {
   const call = await fetchCall(env, callId);
   if (!call) {
     return errorResponse(404, 'Call not found', 'not_found');
   }
-  return jsonResponse({ call });
+  const url = new URL(request.url);
+  const includeTranscript = url.searchParams.get('include_transcript') === '1';
+  const [route, promptVersion, events, transcript] = await Promise.all([
+    fetchCallRoute(env, call.route_id),
+    fetchPromptVersion(env, call.prompt_version_id),
+    fetchCallEvents(env, callId, clamp(url.searchParams.get('events_limit'), 1, 500, 100)),
+    includeTranscript ? fetchTranscript(env, callId, 0, clamp(url.searchParams.get('transcript_limit'), 1, 1000, 300)) : Promise.resolve([])
+  ]);
+  return jsonResponse({ call, route, prompt_version: promptVersion, events, transcript });
 }
 
 async function handleTranscript(callId, request, env) {
@@ -330,6 +568,8 @@ async function handleTranscript(callId, request, env) {
 }
 
 async function handleWebSocket(callId, request, env) {
+  const authError = await requireAdminAuth(request, env);
+  if (authError) return authError;
   const id = env.CALL_ROOM.idFromName(callId);
   const stub = env.CALL_ROOM.get(id);
   const forwarded = withCallIdHeader(request, callId);
@@ -337,15 +577,6 @@ async function handleWebSocket(callId, request, env) {
 }
 
 async function handleCallAction(callId, action, request, env) {
-  const controlBase = getControlBaseUrl(env);
-  if (!controlBase) {
-    return errorResponse(
-      503,
-      'Control API is not configured on this Worker',
-      'control_unavailable'
-    );
-  }
-
   if (action !== 'transfer' && action !== 'hangup') {
     return errorResponse(404, 'Not found', 'not_found');
   }
@@ -359,97 +590,53 @@ async function handleCallAction(callId, action, request, env) {
     }
   }
 
-  const controller = new AbortController();
-  const timeoutMs = parseTimeoutMs(env?.CONTROL_API_TIMEOUT_MS, 8000);
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const headers = {
+  const id = env.CALL_ROOM.idFromName(callId);
+  const stub = env.CALL_ROOM.get(id);
+  const targetPath = action === 'transfer' ? 'transfer' : 'hangup';
+  return stub.fetch(`https://call-room/${targetPath}`, {
+    method: 'POST',
+    headers: {
       'Content-Type': 'application/json',
-      Accept: 'application/json'
-    };
-    if (env?.CONTROL_API_TOKEN) {
-      headers.Authorization = `Bearer ${env.CONTROL_API_TOKEN}`;
-    }
-    if (env?.CONTROL_API_ACCESS_CLIENT_ID) {
-      headers['CF-Access-Client-Id'] = env.CONTROL_API_ACCESS_CLIENT_ID;
-    }
-    if (env?.CONTROL_API_ACCESS_CLIENT_SECRET) {
-      headers['CF-Access-Client-Secret'] = env.CONTROL_API_ACCESS_CLIENT_SECRET;
-    }
-
-    const response = await fetch(
-      `${controlBase}/control/calls/${encodeURIComponent(callId)}/${encodeURIComponent(action)}`,
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload || {}),
-        signal: controller.signal
-      }
-    );
-
-    let responsePayload = null;
-    const contentType = response.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      responsePayload = await response.json().catch(() => null);
-    } else {
-      const text = await response.text().catch(() => '');
-      responsePayload = text ? { message: text } : {};
-    }
-
-    if (!response.ok) {
-      return jsonResponse(
-        responsePayload || {
-          error: {
-            code: 'control_request_failed',
-            message: `Control API failed (${response.status})`
-          }
-        },
-        response.status
-      );
-    }
-
-    if (action === 'hangup') {
-      const endedAt = nowSeconds();
-      await upsertCall(env, {
-        call_id: callId,
-        event: 'status',
-        status: 'ended',
-        ts: endedAt,
-        ended_at: endedAt
-      });
-      await broadcastToRoom(env, callId, {
-        type: 'call.status',
-        call_id: callId,
-        status: 'ended',
-        ended_at: endedAt
-      });
-    }
-
-    return jsonResponse(responsePayload || { ok: true });
-  } catch (err) {
-    if (err?.name === 'AbortError') {
-      return errorResponse(504, 'Control request timed out', 'control_timeout');
-    }
-    return errorResponse(
-      502,
-      'Failed to reach control API',
-      'control_upstream_error',
-      err?.message || String(err)
-    );
-  } finally {
-    clearTimeout(timeout);
-  }
+      'x-call-id': callId
+    },
+    body: JSON.stringify(payload || {})
+  });
 }
 
 async function requestControlLaunch(env, launchPayload) {
-  const controlBase = getControlBaseUrl(env);
-  if (!controlBase) {
+  if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN) {
     return {
       ok: false,
       status: 503,
       payload: {
-        error: { code: 'control_unavailable', message: 'Control API is not configured on this Worker' }
+        error: { code: 'twilio_not_configured', message: 'Twilio credentials are not configured on this Worker' }
+      }
+    };
+  }
+
+  let destinationSipUri;
+  try {
+    destinationSipUri = openAiSipUri(env);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      payload: {
+        error: { code: 'openai_sip_not_configured', message: err.message }
+      }
+    };
+  }
+
+  if (!env.TWILIO_OUTBOUND_FROM || !destinationSipUri || !env.TWILIO_OUTBOUND_STATUS_CALLBACK_URL) {
+    return {
+      ok: false,
+      status: 503,
+      payload: {
+        error: {
+          code: 'outbound_not_configured',
+          message:
+            'Outbound launch is not configured. Set TWILIO_OUTBOUND_FROM, OPENAI_SIP_URI or OPENAI_PROJECT_ID, and TWILIO_OUTBOUND_STATUS_CALLBACK_URL.'
+        }
       }
     };
   }
@@ -459,24 +646,28 @@ async function requestControlLaunch(env, launchPayload) {
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const headers = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json'
-    };
-    if (env?.CONTROL_API_TOKEN) {
-      headers.Authorization = `Bearer ${env.CONTROL_API_TOKEN}`;
-    }
-    if (env?.CONTROL_API_ACCESS_CLIENT_ID) {
-      headers['CF-Access-Client-Id'] = env.CONTROL_API_ACCESS_CLIENT_ID;
-    }
-    if (env?.CONTROL_API_ACCESS_CLIENT_SECRET) {
-      headers['CF-Access-Client-Secret'] = env.CONTROL_API_ACCESS_CLIENT_SECRET;
+    const sipUri = buildSipUriWithParams(destinationSipUri, { 'X-Launch-Id': launchPayload.launch_id });
+    const twiml = buildSipDialTwiml(sipUri);
+    const callbackSeparator = env.TWILIO_OUTBOUND_STATUS_CALLBACK_URL.includes('?') ? '&' : '?';
+    const statusCallback = `${env.TWILIO_OUTBOUND_STATUS_CALLBACK_URL}${callbackSeparator}launch_id=${encodeURIComponent(launchPayload.launch_id)}`;
+    const form = new URLSearchParams();
+    form.set('To', launchPayload.to);
+    form.set('From', env.TWILIO_OUTBOUND_FROM);
+    form.set('Twiml', twiml);
+    form.set('StatusCallback', statusCallback);
+    form.set('StatusCallbackMethod', 'POST');
+    for (const event of ['initiated', 'ringing', 'answered', 'completed']) {
+      form.append('StatusCallbackEvent', event);
     }
 
-    const response = await fetch(`${controlBase}/control/outbound/launch`, {
+    const response = await fetch(`${twilioApiBase(env)}/Calls.json`, {
       method: 'POST',
-      headers,
-      body: JSON.stringify(launchPayload),
+      headers: {
+        Authorization: basicAuthHeader(env.TWILIO_ACCOUNT_SID, env.TWILIO_AUTH_TOKEN),
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json'
+      },
+      body: form.toString(),
       signal: controller.signal
     });
 
@@ -492,7 +683,11 @@ async function requestControlLaunch(env, launchPayload) {
     return {
       ok: response.ok,
       status: response.status,
-      payload
+      payload: {
+        ...payload,
+        twilio_call_sid: payload.sid,
+        status: payload.status
+      }
     };
   } catch (err) {
     if (err?.name === 'AbortError') {
@@ -648,7 +843,7 @@ async function handleOutboundLaunchDetail(launchId, env) {
 }
 
 async function handleInternalLaunchContext(launchId, request, env) {
-  const authError = requireIngestAuth(request, env);
+  const authError = await requireIngestAuth(request, env);
   if (authError) return authError;
 
   const context = await fetchOutboundLaunchContext(env, launchId);
@@ -815,14 +1010,529 @@ async function handleTemplateDelete(templateId, env) {
   }
 }
 
+async function handleConfigState(request, env) {
+  const url = new URL(request.url);
+  const [phoneNumbers, routes, callerGroups, templates] = await Promise.all([
+    fetchPhoneNumbers(env),
+    fetchPromptRoutes(env),
+    fetchCallerGroups(env),
+    fetchPromptTemplates(env, { includeInactive: url.searchParams.get('include_inactive') !== '0' })
+  ]);
+
+  const workerBase = url.origin;
+  return jsonResponse({
+    ingress: {
+      mode: 'twilio_sip_trunk_to_openai',
+      twilio_target: env.OPENAI_PROJECT_ID
+        ? `sip:${env.OPENAI_PROJECT_ID}@sip.api.openai.com;transport=tls`
+        : 'sip:$OPENAI_PROJECT_ID@sip.api.openai.com;transport=tls',
+      openai_webhook_url: `${workerBase}/openai/webhook`,
+      legacy_twiml_bridge_url: `${workerBase}/twilio/inbound/voice`,
+      notes:
+        'Inbound production calls should route from Twilio SIP trunk directly to OpenAI SIP. The Worker accepts OpenAI realtime.call.incoming webhooks and uses called-number routes below.'
+    },
+    readiness: {
+      openai_api_key: Boolean(env.OPENAI_API_KEY),
+      openai_webhook_secret: Boolean(env.OPENAI_WEBHOOK_SECRET),
+      openai_project_id: Boolean(env.OPENAI_PROJECT_ID),
+      default_transfer_target: Boolean(env.DEFAULT_TRANSFER_TARGET_URI || env.HUMAN_AGENT_NUMBER)
+    },
+    phone_numbers: phoneNumbers,
+    prompt_routes: materializePromptRoutes(routes, env),
+    caller_groups: callerGroups,
+    outbound_templates: templates
+  });
+}
+
+function materializePromptRoutes(routes, env) {
+  return (routes || []).map((route) => ({
+    ...route,
+    prompt_template:
+      route.prompt_template === '__ENV_DEFAULT_INSTRUCTIONS__'
+        ? env.DEFAULT_INSTRUCTIONS || DEFAULT_PROMPT
+        : route.prompt_template
+  }));
+}
+
+async function handlePhoneNumberList(env) {
+  return jsonResponse({ items: await fetchPhoneNumbers(env) });
+}
+
+async function parseJsonPayload(request) {
+  try {
+    return await request.json();
+  } catch (_err) {
+    return null;
+  }
+}
+
+async function handlePhoneNumberUpsert(request, env, pathId = null) {
+  const payload = await parseJsonPayload(request);
+  if (!payload) return errorResponse(400, 'Invalid JSON payload');
+
+  const phoneNumber = normalizeE164(payload.phone_number);
+  if (!phoneNumber) {
+    return errorResponse(400, 'phone_number must be E.164 format, for example +16313491666', 'invalid_phone_number');
+  }
+
+  const id = normalizeConfigId(pathId || payload.id || phoneNumber.replace(/^\+/, 'phone_'));
+  if (!id) return errorResponse(400, 'id is required and must match [a-zA-Z0-9_-]', 'invalid_id');
+
+  const defaultRouteId =
+    payload.default_route_id === undefined || payload.default_route_id === null || payload.default_route_id === ''
+      ? null
+      : normalizeConfigId(payload.default_route_id);
+  if (payload.default_route_id && !defaultRouteId) {
+    return errorResponse(400, 'default_route_id is invalid', 'invalid_default_route_id');
+  }
+
+  try {
+    const phone = await upsertPhoneNumber(env, {
+      id,
+      phone_number: phoneNumber,
+      display_name: normalizeRequiredText(payload.display_name || phoneNumber, 120),
+      default_route_id: defaultRouteId,
+      enabled: payload.enabled,
+      notes: normalizeOptionalText(payload.notes, 1000)
+    });
+    return jsonResponse({ ok: true, phone_number: phone }, request.method === 'POST' ? 201 : 200);
+  } catch (err) {
+    const message = err?.message || String(err);
+    if (message.includes('UNIQUE constraint failed')) {
+      return errorResponse(409, 'Phone number or id already exists', 'conflict');
+    }
+    if (message.includes('FOREIGN KEY constraint failed')) {
+      return errorResponse(400, 'default_route_id does not exist', 'invalid_default_route_id');
+    }
+    return errorResponse(500, 'Failed to save phone number', 'phone_number_save_failed', message);
+  }
+}
+
+function normalizeRoutePayload(payload, pathId = null) {
+  const id = normalizeConfigId(pathId || payload?.id || '');
+  if (!id) return { error: errorResponse(400, 'id is required and must match [a-zA-Z0-9_-]', 'invalid_id') };
+
+  const name = normalizeRequiredText(payload?.name, 160);
+  if (!name) return { error: errorResponse(400, 'name is required', 'invalid_name') };
+
+  const calledNumber = payload?.called_number ? normalizeE164(payload.called_number) : null;
+  if (payload?.called_number && !calledNumber) {
+    return { error: errorResponse(400, 'called_number must be E.164 format', 'invalid_called_number') };
+  }
+
+  const callerNumber = payload?.caller_number ? normalizeE164(payload.caller_number) : null;
+  if (payload?.caller_number && !callerNumber) {
+    return { error: errorResponse(400, 'caller_number must be E.164 format', 'invalid_caller_number') };
+  }
+  const callerGroupId = payload?.caller_group_id ? normalizeConfigId(payload.caller_group_id) : null;
+  if (payload?.caller_group_id && !callerGroupId) {
+    return { error: errorResponse(400, 'caller_group_id is invalid', 'invalid_caller_group_id') };
+  }
+  if (callerNumber && callerGroupId) {
+    return { error: errorResponse(400, 'Use caller_number or caller_group_id, not both', 'invalid_match_condition') };
+  }
+
+  const promptTemplate = normalizeRequiredText(payload?.prompt_template, 20000);
+  if (!promptTemplate) return { error: errorResponse(400, 'prompt_template is required', 'invalid_prompt_template') };
+
+  const transferTarget = payload?.transfer_target_uri
+    ? normalizeReferTargetUri(payload.transfer_target_uri)
+    : null;
+  if (payload?.transfer_target_uri && !transferTarget) {
+    return { error: errorResponse(400, 'transfer_target_uri must be tel:+number or sip:user@example.com', 'invalid_transfer_target') };
+  }
+
+  const priority = clamp(payload?.priority, 0, 10000, 100);
+  const model = normalizeRequiredText(payload?.model || envDefaultModel(), 120);
+  const voice = normalizeOptionalText(payload?.voice, 80);
+  const reasoningEffort = normalizeOptionalText(payload?.reasoning_effort || 'low', 40);
+  const transcriptionModel = normalizeOptionalText(payload?.transcription_model || 'gpt-realtime-whisper', 120);
+  const transcriptionDelay = normalizeOptionalText(payload?.transcription_delay || 'low', 40);
+  const turnDetectionType = normalizeOptionalText(payload?.turn_detection_type || 'semantic_vad', 80);
+
+  return {
+    route: {
+      id,
+      name,
+      called_number: calledNumber,
+      caller_number: callerNumber,
+      caller_group_id: callerGroupId,
+      priority,
+      model,
+      voice,
+      reasoning_effort: reasoningEffort,
+      transcription_model: transcriptionModel,
+      transcription_delay: transcriptionDelay,
+      turn_detection_type: turnDetectionType,
+      prompt_template: promptTemplate,
+      transfer_target_uri: transferTarget,
+      enabled: payload?.enabled
+    }
+  };
+}
+
+function envDefaultModel() {
+  return 'gpt-realtime-2';
+}
+
+async function handlePromptRouteList(env) {
+  return jsonResponse({ items: materializePromptRoutes(await fetchPromptRoutes(env), env) });
+}
+
+async function handlePromptRouteUpsert(request, env, pathId = null) {
+  const payload = await parseJsonPayload(request);
+  if (!payload) return errorResponse(400, 'Invalid JSON payload');
+
+  const normalized = normalizeRoutePayload(payload, pathId);
+  if (normalized.error) return normalized.error;
+
+  try {
+    const result = await upsertPromptRoute(env, normalized.route);
+    let promptVersion = null;
+    if (result.promptChanged && result.route) {
+      promptVersion = await createPromptVersion(env, result.route, {
+        changedBy: 'dashboard',
+        changeNote: request.method === 'POST' ? 'route created from dashboard' : 'route updated from dashboard'
+      });
+    }
+    if (result.route?.called_number) {
+      const existingPhone = (await fetchPhoneNumbers(env)).find((phone) => phone.phone_number === result.route.called_number);
+      if (existingPhone && !existingPhone.default_route_id) {
+        await upsertPhoneNumber(env, { ...existingPhone, default_route_id: result.route.id });
+      }
+    }
+    return jsonResponse({ ok: true, route: result.route, prompt_version: promptVersion }, request.method === 'POST' ? 201 : 200);
+  } catch (err) {
+    const message = err?.message || String(err);
+    if (message.includes('UNIQUE constraint failed')) {
+      return errorResponse(409, 'Route id already exists', 'conflict');
+    }
+    return errorResponse(500, 'Failed to save prompt route', 'route_save_failed', message);
+  }
+}
+
+async function handlePromptRouteVersions(routeId, request, env) {
+  const normalizedId = normalizeConfigId(routeId);
+  if (!normalizedId) return errorResponse(400, 'Invalid route id', 'invalid_route_id');
+  const route = await fetchPromptRoute(env, normalizedId);
+  if (!route) return errorResponse(404, 'Route not found', 'not_found');
+  const url = new URL(request.url);
+  const limit = clamp(url.searchParams.get('limit'), 1, 100, 20);
+  const items = (await fetchPromptVersions(env, normalizedId, limit)).map((version) => ({
+    ...version,
+    prompt_template:
+      version.prompt_template === '__ENV_DEFAULT_INSTRUCTIONS__'
+        ? env.DEFAULT_INSTRUCTIONS || DEFAULT_PROMPT
+        : version.prompt_template
+  }));
+  return jsonResponse({ items });
+}
+
+async function handleCallerGroupList(env) {
+  return jsonResponse({ items: await fetchCallerGroups(env) });
+}
+
+async function handleCallerGroupUpsert(request, env, pathId = null) {
+  const payload = await parseJsonPayload(request);
+  if (!payload) return errorResponse(400, 'Invalid JSON payload');
+  const id = normalizeConfigId(pathId || payload.id || '');
+  if (!id) return errorResponse(400, 'id is required and must match [a-zA-Z0-9_-]', 'invalid_id');
+  const name = normalizeRequiredText(payload.name, 160);
+  if (!name) return errorResponse(400, 'name is required', 'invalid_name');
+  const members = Array.isArray(payload.members)
+    ? payload.members.map((member) => ({
+        caller_number: normalizeE164(member.caller_number || member.phone_number || ''),
+        label: normalizeOptionalText(member.label, 160)
+      }))
+    : [];
+  const invalidMember = members.find((member) => !member.caller_number);
+  if (invalidMember) return errorResponse(400, 'caller group members must be E.164 numbers', 'invalid_member');
+
+  try {
+    const group = await upsertCallerGroup(env, {
+      id,
+      name,
+      description: normalizeOptionalText(payload.description, 500),
+      members
+    });
+    return jsonResponse({ ok: true, group }, request.method === 'POST' ? 201 : 200);
+  } catch (err) {
+    const message = err?.message || String(err);
+    if (message.includes('UNIQUE constraint failed')) {
+      return errorResponse(409, 'Caller group already exists', 'conflict');
+    }
+    return errorResponse(500, 'Failed to save caller group', 'caller_group_save_failed', message);
+  }
+}
+
+async function getLatestOrCreatePromptVersion(env, route) {
+  if (!route?.id) return null;
+  const latest = await env.DB.prepare(
+    'SELECT id, version FROM prompt_versions WHERE route_id = ? ORDER BY version DESC LIMIT 1'
+  )
+    .bind(route.id)
+    .first();
+  if (latest) return latest;
+  return createPromptVersion(env, route, { changedBy: 'worker', changeNote: 'Initial route version' });
+}
+
+async function recordWebhookEvent(env, request, event) {
+  const webhookId = request.headers.get('webhook-id') || crypto.randomUUID();
+  const result = await env.DB.prepare(
+    'INSERT OR IGNORE INTO webhook_events (webhook_id, event_type, call_id, received_at) VALUES (?, ?, ?, ?)'
+  )
+    .bind(webhookId, event?.type || 'unknown', event?.data?.call_id || event?.data?.id || null, nowSeconds())
+    .run();
+  const changes = result?.meta?.changes || result?.meta?.changed_db || result?.changes || 0;
+  return changes > 0;
+}
+
+async function handleOpenAIWebhook(request, env, ctx) {
+  if (request.method !== 'POST') {
+    return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+  }
+
+  const contentLength = Number(request.headers.get('content-length') || 0);
+  if (contentLength > 1024 * 1024) {
+    return errorResponse(413, 'Webhook payload is too large', 'payload_too_large');
+  }
+
+  const body = await request.text();
+  try {
+    await verifyOpenAIWebhookSignature(body, request.headers, env.OPENAI_WEBHOOK_SECRET);
+  } catch (err) {
+    if (err?.name === 'InvalidWebhookSignatureError') {
+      return new Response('Invalid signature', { status: 400 });
+    }
+    return errorResponse(500, 'Webhook verification failed', 'webhook_verification_failed', err?.message || String(err));
+  }
+
+  let event;
+  try {
+    event = JSON.parse(body);
+  } catch (_err) {
+    return errorResponse(400, 'Invalid webhook JSON', 'invalid_json');
+  }
+
+  const isNew = await recordWebhookEvent(env, request, event);
+  if (!isNew) {
+    return jsonResponse({ ok: true, duplicate: true });
+  }
+
+  if (event?.type === 'realtime.call.incoming') {
+    ctx.waitUntil(handleOpenAIIncoming(event, env));
+    return jsonResponse({ ok: true, accepted: true }, 202);
+  }
+
+  if (event?.type === 'realtime.call.ended' || event?.type === 'realtime.call.disconnected') {
+    ctx.waitUntil(handleOpenAIEnded(event, env));
+    return jsonResponse({ ok: true });
+  }
+
+  return jsonResponse({ ok: true, ignored: true });
+}
+
+async function handleOpenAIIncoming(event, env) {
+  const identity = extractCallIdentity(event);
+  if (!identity.call_id) {
+    throw new Error('Incoming OpenAI call webhook is missing data.call_id');
+  }
+
+  const route = await resolvePromptRoute(env, {
+    calledNumber: identity.called_number,
+    callerNumber: identity.caller_number
+  });
+  if (!route) {
+    const ts = nowSeconds();
+    await upsertCall(env, {
+      ...identity,
+      event: 'end',
+      status: 'rejected',
+      ts,
+      started_at: ts,
+      ended_at: ts,
+      last_seq: 0
+    });
+    await insertCallEvent(env, {
+      call_id: identity.call_id,
+      ts,
+      type: 'route_resolution_failed',
+      summary: 'No enabled prompt route matched incoming call',
+      raw_json: JSON.stringify({ called_number: identity.called_number, caller_number: identity.caller_number })
+    });
+    await rejectOpenAICall(identity.call_id, env, 486);
+    return;
+  }
+  const promptVersion = await getLatestOrCreatePromptVersion(env, route);
+  const transferTarget = normalizeReferTargetUri(
+    route?.transfer_target_uri || env.DEFAULT_TRANSFER_TARGET_URI || env.HUMAN_AGENT_NUMBER || ''
+  );
+  const ts = nowSeconds();
+  const call = {
+    ...identity,
+    event: 'start',
+    status: 'incoming',
+    ts,
+    started_at: ts,
+    route_id: route?.id || null,
+    prompt_version_id: promptVersion?.id || null,
+    transfer_target_uri: transferTarget,
+    template_id: identity.launch_id ? null : undefined,
+    last_seq: 0
+  };
+
+  await upsertCall(env, call);
+  await insertCallEvent(env, {
+    call_id: identity.call_id,
+    ts,
+    type: 'openai.incoming',
+    summary: 'Incoming OpenAI Realtime call',
+    raw_json: JSON.stringify({ type: event.type, data: event.data })
+  });
+
+  const id = env.CALL_ROOM.idFromName(identity.call_id);
+  const stub = env.CALL_ROOM.get(id);
+  const response = await stub.fetch('https://call-room/start', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-call-id': identity.call_id
+    },
+    body: JSON.stringify({ event, call, route })
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new Error(`CallRoom start failed (${response.status}): ${text}`);
+  }
+
+  async function rejectOpenAICall(callId, env, statusCode = 486) {
+    const response = await fetch(`https://api.openai.com/v1/realtime/calls/${encodeURIComponent(callId)}/reject`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ status_code: statusCode })
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`OpenAI reject failed (${response.status}): ${text}`);
+    }
+  }
+}
+
+async function handleOpenAIEnded(event, env) {
+  const callId = event?.data?.call_id || event?.data?.id;
+  if (!callId) return;
+  const endedAt = nowSeconds();
+  await upsertCall(env, {
+    call_id: callId,
+    event: 'end',
+    status: 'ended',
+    ts: endedAt,
+    ended_at: endedAt
+  });
+  await insertCallEvent(env, {
+    call_id: callId,
+    ts: endedAt,
+    type: event.type,
+    summary: 'OpenAI reported call ended',
+    raw_json: JSON.stringify(event)
+  });
+  await broadcastToRoom(env, callId, {
+    type: 'call.status',
+    call_id: callId,
+    status: 'ended',
+    ended_at: endedAt
+  });
+}
+
+async function handleTwilioInboundVoice(request, env) {
+  let destinationSipUri;
+  try {
+    destinationSipUri = openAiSipUri(env);
+  } catch (err) {
+    return new Response(err.message, { status: 503 });
+  }
+  if (!destinationSipUri) {
+    return new Response('OPENAI_SIP_URI or OPENAI_PROJECT_ID is not configured.', { status: 503 });
+  }
+  const body = request.method === 'POST' ? await request.text() : '';
+  const form = parseFormEncoded(body);
+  const sipUri = buildSipUriWithParams(destinationSipUri, {
+    'X-Twilio-CallSid': form.CallSid,
+    'X-Caller-Number': form.From,
+    'X-Called-Number': form.To || env.TWILIO_INBOUND_PHONE_NUMBER
+  });
+  return new Response(buildSipDialTwiml(sipUri), {
+    headers: { 'Content-Type': 'text/xml; charset=utf-8' }
+  });
+}
+
+async function handleTwilioOutboundStatus(request, env) {
+  const url = new URL(request.url);
+  const form = parseFormEncoded(await request.text());
+  const launchId = String(url.searchParams.get('launch_id') || form.launch_id || '').trim();
+  if (!launchId) {
+    return new Response(null, { status: 204 });
+  }
+  const callStatus = form.CallStatus || form.CallStatusCallbackEvent || '';
+  const event = mapTwilioCallStatusToOutboundEvent(callStatus) || 'launch.queued';
+  const timestampSeconds = nowSeconds();
+  const payload = {
+    launch_id: launchId,
+    event,
+    twilio_call_sid: form.CallSid || null,
+    twilio_status: callStatus,
+    twilio_call_duration: form.CallDuration || null,
+    twilio_error_code: form.ErrorCode || null,
+    twilio_error_message: form.ErrorMessage || null,
+    answered_at: event === 'launch.answered' ? timestampSeconds : undefined,
+    ended_at: event === 'launch.completed' || event === 'launch.failed' ? timestampSeconds : undefined
+  };
+  await handleIngestOutbound(
+    new Request('https://worker/ingest/outbound', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.INGEST_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    }),
+    env
+  );
+  return new Response(null, { status: 204 });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
     const url = new URL(request.url);
     const segments = url.pathname.split('/').filter(Boolean);
+
+    if (segments.length === 0 && env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    if (segments[0] === 'health') {
+      return jsonResponse({ status: 'ok', runtime: 'cloudflare-worker' });
+    }
+
+    if (segments[0] === 'openai' && segments[1] === 'webhook') {
+      return handleOpenAIWebhook(request, env, ctx);
+    }
+
+    if (segments[0] === 'twilio' && segments[1] === 'inbound' && segments[2] === 'voice') {
+      return handleTwilioInboundVoice(request, env);
+    }
+
+    if (segments[0] === 'twilio' && segments[1] === 'outbound' && segments[2] === 'status') {
+      if (request.method !== 'POST') return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+      return handleTwilioOutboundStatus(request, env);
+    }
 
     if (segments[0] === 'ingest') {
       if (request.method !== 'POST') {
@@ -848,6 +1558,14 @@ export default {
     }
 
     if (segments[0] === 'api' && segments[1] === 'calls') {
+      const authError = await requireAdminAuth(request, env);
+      if (authError) return authError;
+      if (segments.length === 3 && segments[2] === 'active') {
+        if (request.method !== 'GET') {
+          return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+        }
+        return handleActiveCalls(request, env);
+      }
       if (segments.length === 2) {
         if (request.method !== 'GET') {
           return errorResponse(405, 'Method not allowed', 'method_not_allowed');
@@ -864,11 +1582,32 @@ export default {
         }
         return handleCallAction(callId, segments[4], request, env);
       }
+      if (segments.length === 4 && (segments[3] === 'transfer' || segments[3] === 'hangup')) {
+        if (request.method !== 'POST') {
+          return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+        }
+        return handleCallAction(callId, segments[3], request, env);
+      }
+      if (segments.length === 4 && segments[3] === 'instructions') {
+        if (request.method !== 'POST') {
+          return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+        }
+        const id = env.CALL_ROOM.idFromName(callId);
+        const stub = env.CALL_ROOM.get(id);
+        return stub.fetch('https://call-room/instructions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-call-id': callId
+          },
+          body: await request.text()
+        });
+      }
       if (request.method !== 'GET') {
         return errorResponse(405, 'Method not allowed', 'method_not_allowed');
       }
       if (segments.length === 3) {
-        return handleCallDetail(callId, env);
+        return handleCallDetail(callId, request, env);
       }
       if (segments.length === 4 && segments[3] === 'transcript') {
         return handleTranscript(callId, request, env);
@@ -876,7 +1615,59 @@ export default {
       return errorResponse(404, 'Not found', 'not_found');
     }
 
+    if (segments[0] === 'api' && segments[1] === 'config') {
+      const authError = await requireAdminAuth(request, env);
+      if (authError) return authError;
+      if (request.method !== 'GET') return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+      return handleConfigState(request, env);
+    }
+
+    if (segments[0] === 'api' && segments[1] === 'phone-numbers') {
+      const authError = await requireAdminAuth(request, env);
+      if (authError) return authError;
+      if (segments.length === 2) {
+        if (request.method === 'GET') return handlePhoneNumberList(env);
+        if (request.method === 'POST') return handlePhoneNumberUpsert(request, env);
+        return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+      }
+      const phoneId = segments[2];
+      if (request.method === 'PUT') return handlePhoneNumberUpsert(request, env, phoneId);
+      return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+    }
+
+    if (segments[0] === 'api' && segments[1] === 'caller-groups') {
+      const authError = await requireAdminAuth(request, env);
+      if (authError) return authError;
+      if (segments.length === 2) {
+        if (request.method === 'GET') return handleCallerGroupList(env);
+        if (request.method === 'POST') return handleCallerGroupUpsert(request, env);
+        return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+      }
+      const groupId = segments[2];
+      if (request.method === 'PUT' || request.method === 'PATCH') return handleCallerGroupUpsert(request, env, groupId);
+      return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+    }
+
+    if (segments[0] === 'api' && (segments[1] === 'prompt-routes' || segments[1] === 'routes')) {
+      const authError = await requireAdminAuth(request, env);
+      if (authError) return authError;
+      if (segments.length === 2) {
+        if (request.method === 'GET') return handlePromptRouteList(env);
+        if (request.method === 'POST') return handlePromptRouteUpsert(request, env);
+        return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+      }
+      const routeId = segments[2];
+      if (segments.length === 4 && segments[3] === 'versions') {
+        if (request.method !== 'GET') return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+        return handlePromptRouteVersions(routeId, request, env);
+      }
+      if (request.method === 'PUT' || request.method === 'PATCH') return handlePromptRouteUpsert(request, env, routeId);
+      return errorResponse(405, 'Method not allowed', 'method_not_allowed');
+    }
+
     if (segments[0] === 'api' && segments[1] === 'outbound') {
+      const authError = await requireAdminAuth(request, env);
+      if (authError) return authError;
       if (segments[2] === 'templates') {
         if (segments.length === 3) {
           if (request.method === 'GET') return handleTemplateList(request, env);
@@ -921,6 +1712,10 @@ export default {
         return errorResponse(405, 'Method not allowed', 'method_not_allowed');
       }
       return handleWebSocket(segments[2], request, env);
+    }
+
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
     }
 
     return errorResponse(404, 'Not found', 'not_found');

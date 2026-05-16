@@ -90,56 +90,78 @@ OpenAI terminates the RTP/audio path. Our code only needs to:
 
 ## Deployment topology
 
-The current production shape is split across three surfaces:
+The refactored production shape is one Cloudflare Worker deployment:
 
-- `src/server.js` runtime on Docker/AWS
-  - Owns the live call runtime: `/openai/webhook`, Realtime `/accept`, the per-call OpenAI WebSocket, in-memory `activeCalls`, transfer/hangup actions, and Twilio outbound origination.
-- `cf/` Cloudflare Worker + Durable Objects + D1
-  - Owns the operator/control plane: transcript persistence, call history APIs, outbound launch records, prompt template CRUD, and live transcript fan-out to the dashboard.
-- `cf-pages/` Cloudflare Pages frontend
-  - Owns the operator UI and talks to the Worker API rather than directly to the Docker service.
+- `cf/` Worker
+  - Serves the built React dashboard through Workers Static Assets.
+  - Handles `/openai/webhook`, `/api/*`, `/ws/*`, `/twilio/*`, `/ingest/*`, and `/health`.
+  - Uses one `CallRoom` Durable Object per OpenAI `call_id` for the OpenAI sideband WebSocket, live transcript broadcast, transfer, hangup, and runtime prompt patching.
+  - Uses D1 as the source of truth for phone numbers, prompt routes, prompt versions, calls, transcript segments, outbound launches, and call events.
+- `dashboard/` React/Vite frontend
+  - Builds into `dashboard/dist`, which Wrangler deploys with the Worker.
+  - Defaults to same-origin API/WebSocket URLs, so no separate Pages deployment or API base is needed in production.
 
-That separation matters for future migration work:
+The old Docker/AWS runtime and `cf-runtime/` container path are now legacy only; new call handling should go through the Worker.
 
-- Docker/AWS currently holds the stateful realtime call session.
-- Cloudflare Worker currently holds the durable data model and dashboard API.
-- A future Cloudflare Containers migration should move the Docker runtime without deleting the existing Worker/Pages responsibilities.
+### Required Worker secrets
 
-### Cloudflare Worker control proxy (for dashboard actions)
+Set secrets with `wrangler secret put` or `wrangler secret bulk`; do not commit them:
 
-If your dashboard calls the Cloudflare Worker API, configure these Worker secrets/vars so Worker can proxy actions to your ELB-hosted Docker service:
+- `OPENAI_API_KEY`
+- `OPENAI_WEBHOOK_SECRET`
+- `ADMIN_API_TOKEN`
+- `INGEST_TOKEN`
+- `DEFAULT_INSTRUCTIONS`
+- Optional for direct inbound setup guidance / OpenAI project scoping: `OPENAI_PROJECT_ID` (`proj_...`)
+- Optional for outbound launch or legacy TwiML bridge only: `OPENAI_SIP_URI`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_OUTBOUND_FROM`, `TWILIO_OUTBOUND_STATUS_CALLBACK_URL`
+- Optional runtime controls: `WELCOME_MESSAGE`, `HUMAN_AGENT_NUMBER`, `DEFAULT_TRANSFER_TARGET_URI`
 
-- `CONTROL_API_BASE_URL`: Base URL for this service (for example `https://voice-api.example.com`).
-- `CONTROL_API_TOKEN`: Optional token forwarded as bearer auth to `/control/calls/:call_id/*` and `/control/outbound/launch`.
-- `CONTROL_API_TIMEOUT_MS`: Optional upstream timeout in milliseconds (default `8000`).
-- Optional Cloudflare Access service token headers (if your ELB/API is protected by Access):
-  - `CONTROL_API_ACCESS_CLIENT_ID`
-  - `CONTROL_API_ACCESS_CLIENT_SECRET`
-
-### Cloudflare Pages console (`cf-pages`)
-
-The operator UI for this workflow is the static console in `cf-pages/`. It includes:
-- live calls + transcript view
-- outbound launch form (`to`, `template`, optional `callee_name`, objective note)
-- recent launch status list
-- prompt template CRUD/default management (including optional `opening_script` placeholders like `{{callee_name}}`)
-
-Deploy `cf-pages` directly to Cloudflare Pages as a static directory (no build command required).
+### Cloudflare Worker deploy
 
 ```bash
-npx wrangler pages deploy cf-pages --project-name <your-pages-project>
+cd dashboard
+npm run build
+
+cd ../cf
+npx wrangler types
+npx wrangler d1 migrations apply call_console --remote
+npx wrangler deploy
 ```
+
+Current production Worker URL:
+
+```text
+https://call-console-api.uapplts.workers.dev
+```
+
+Configure OpenAI Realtime SIP webhook to:
+
+```text
+https://call-console-api.uapplts.workers.dev/openai/webhook
+```
+
+Configure Twilio/Twilio Elastic SIP Trunking so `+16313491666` routes directly to the OpenAI Realtime SIP connector:
+
+```text
+sip:$OPENAI_PROJECT_ID@sip.api.openai.com;transport=tls
+```
+
+Do not use the Worker `/twilio/inbound/voice` endpoint for the new inbound path. It remains only as a legacy/fallback TwiML bridge and for outbound launch flows that still originate through Twilio REST.
+
+Use the dashboard **Admin token** field to authenticate API/WebSocket access. The **Configuration** tab edits phone numbers, caller groups, called-number prompt routes, model/voice/transcription settings, route transfer targets, and prompt versions.
 
 ### Enabling the transfer tool
 
-1. **Set destination number**  
-   Configure `HUMAN_AGENT_NUMBER` in E.164 format (for example `+14155550123`).
-2. **Prompt the model**  
+1. **Set destination number**
+   Configure `HUMAN_AGENT_NUMBER`, `DEFAULT_TRANSFER_TARGET_URI`, or a route-level transfer target. Accepted transfer targets are `tel:+14155550123` or `sip:agent@example.com`.
+2. **Prompt the model**
    Update `config/agent_prompt.md` to tell the AI when to call the `transfer_to_human` tool (for example: “If the caller asks for a person, call the `transfer_to_human` function.”).
-3. **Twilio conference fallback (optional)**  
-   If you migrate to a Twilio conference-based warm-transfer architecture, you can also provide conference metadata (`conferenceName`, `callToken`) and Twilio credentials to transfer by adding a participant to the conference.
+3. **Twilio/OpenAI SIP transfer**
+   The Worker calls OpenAI Realtime `refer` for phone handoff. Twilio Elastic SIP Trunking must allow SIP REFER/PSTN transfer for `tel:` targets.
 
-## Run in Docker
+## Legacy Docker runtime
+
+The Docker runtime is retained only as historical fallback while the Worker migration is validated.
 
 ```bash
 docker build -t twilio-phone-agent .
@@ -178,29 +200,35 @@ Before running it, make sure:
 - `docker` is running locally
 - the ECR repository already exists, or you uncomment the one-time `aws ecr create-repository ...` line in `upload_ecr.bash`
 
-## Cloudflare deployment surfaces
+## Legacy Cloudflare Containers path
 
-### Worker backend (`cf/`)
+The AWS-hosted Docker runtime can also be deployed to Cloudflare Containers through the checked-in `cf-runtime/` Worker wrapper, but this is no longer the target architecture.
 
-Deploy the Cloudflare Worker API from `cf/`:
-
-```bash
-npx --prefix cf wrangler deploy
-```
-
-Apply D1 migrations when the schema changes:
+Initial setup and later image rollouts use the same helper:
 
 ```bash
-npx --prefix cf wrangler d1 migrations apply call_console
+./deploy_cf_container.bash
 ```
 
-### Pages frontend (`cf-pages/`)
+If you have runtime-only values that are not stored in the root `.env`, add them to `.env.cloudflare-runtime` first. A starter example is included as `.env.cloudflare-runtime.example`.
 
-Deploy the static operator UI:
+What it does:
 
-```bash
-npx --prefix cf wrangler pages deploy cf-pages --project-name <your-pages-project>
-```
+- verifies Docker is running locally
+- uploads values from the root `.env` file as Worker secrets for the runtime
+- merges optional overrides from `.env.cloudflare-runtime`
+- deploys the `cf-runtime/` Worker
+- builds the root `Dockerfile`
+- pushes the container image to Cloudflare's registry
+
+The runtime Worker is configured for the custom domain `sbphone.liangts.com`. After deploy, these endpoints should be served from that hostname:
+
+- `https://sbphone.liangts.com/health`
+- `https://sbphone.liangts.com/openai/webhook`
+- `https://sbphone.liangts.com/control/calls/:call_id/transfer`
+- `https://sbphone.liangts.com/control/calls/:call_id/hangup`
+- `https://sbphone.liangts.com/control/outbound/launch`
+- `https://sbphone.liangts.com/twilio/outbound/status`
 
 ## Preparing for Cloudflare Containers
 

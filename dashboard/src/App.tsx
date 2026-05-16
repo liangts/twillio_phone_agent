@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 const STORAGE_KEY = 'callboard_api_base'
+const ADMIN_TOKEN_KEY = 'callboard_admin_token'
 const DEFAULT_STATUS = 'live'
 const CALLS_PAGE_SIZE = 50
 const TRANSCRIPT_PAGE_SIZE = 200
@@ -16,6 +17,10 @@ type CallSummary = {
   from_uri?: string | null
   to_uri?: string | null
   conference_name?: string | null
+  called_number?: string | null
+  caller_number?: string | null
+  route_id?: string | null
+  prompt_version_id?: string | null
   last_seq?: number | null
   updated_at?: number | null
   provider?: string | null
@@ -36,11 +41,120 @@ type CallsResponse = {
 
 type CallDetailResponse = {
   call?: CallSummary
+  route?: PromptRouteConfig | null
+  prompt_version?: PromptVersion | null
+  events?: CallEvent[]
+  transcript?: TranscriptSegment[]
+}
+
+type CallEvent = {
+  event_id?: string
+  ts?: number
+  type?: string
+  summary?: string | null
+  raw_json?: string | null
+}
+
+type CallerGroup = {
+  id: string
+  name: string
+  description?: string | null
+  created_at?: number
+  updated_at?: number
 }
 
 type TranscriptResponse = {
   items?: TranscriptSegment[]
   last_seq?: number
+}
+
+type PhoneNumberConfig = {
+  id: string
+  phone_number: string
+  display_name: string
+  default_route_id?: string | null
+  default_route_name?: string | null
+  enabled?: number | boolean
+  notes?: string | null
+}
+
+type PromptRouteConfig = {
+  id: string
+  name: string
+  called_number?: string | null
+  caller_number?: string | null
+  priority?: number
+  model?: string | null
+  voice?: string | null
+  reasoning_effort?: string | null
+  transcription_model?: string | null
+  transcription_delay?: string | null
+  turn_detection_type?: string | null
+  prompt_template: string
+  transfer_target_uri?: string | null
+  caller_group_id?: string | null
+  enabled?: number | boolean
+  latest_version?: number
+}
+
+type PromptVersion = {
+  id: string
+  route_id: string
+  version: number
+  prompt_template: string
+  changed_by?: string | null
+  change_note?: string | null
+  created_at?: number
+}
+
+type OutboundTemplate = {
+  template_id: string
+  name: string
+  instruction_block: string
+  is_active?: number | boolean
+  is_default?: number | boolean
+}
+
+type ConfigResponse = {
+  ingress?: {
+    mode?: string
+    twilio_target?: string
+    openai_webhook_url?: string
+    legacy_twiml_bridge_url?: string
+    notes?: string
+  }
+  readiness?: Record<string, boolean>
+  phone_numbers?: PhoneNumberConfig[]
+  prompt_routes?: PromptRouteConfig[]
+  caller_groups?: CallerGroup[]
+  outbound_templates?: OutboundTemplate[]
+}
+
+type RouteForm = {
+  id: string
+  name: string
+  called_number: string
+  caller_number: string
+  priority: string
+  model: string
+  voice: string
+  reasoning_effort: string
+  transcription_model: string
+  transcription_delay: string
+  turn_detection_type: string
+  transfer_target_uri: string
+  caller_group_id: string
+  enabled: boolean
+  prompt_template: string
+}
+
+type PhoneForm = {
+  id: string
+  phone_number: string
+  display_name: string
+  default_route_id: string
+  enabled: boolean
+  notes: string
 }
 
 type ToastVariant = 'success' | 'error' | 'warning'
@@ -104,11 +218,64 @@ function isTypingElement(el: Element | null): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable
 }
 
+function emptyRouteForm(): RouteForm {
+  return {
+    id: '',
+    name: '',
+    called_number: '+16313491666',
+    caller_number: '',
+    priority: '10',
+    model: 'gpt-realtime-2',
+    voice: 'marin',
+    reasoning_effort: 'low',
+    transcription_model: 'gpt-realtime-whisper',
+    transcription_delay: 'low',
+    turn_detection_type: 'semantic_vad',
+    transfer_target_uri: '',
+    caller_group_id: '',
+    enabled: true,
+    prompt_template: '',
+  }
+}
+
+function routeToForm(route: PromptRouteConfig): RouteForm {
+  return {
+    id: route.id || '',
+    name: route.name || '',
+    called_number: route.called_number || '',
+    caller_number: route.caller_number || '',
+    priority: String(route.priority ?? 100),
+    model: route.model || 'gpt-realtime-2',
+    voice: route.voice || '',
+    reasoning_effort: route.reasoning_effort || 'low',
+    transcription_model: route.transcription_model || 'gpt-realtime-whisper',
+    transcription_delay: route.transcription_delay || 'low',
+    turn_detection_type: route.turn_detection_type || 'semantic_vad',
+    transfer_target_uri: route.transfer_target_uri || '',
+    caller_group_id: route.caller_group_id || '',
+    enabled: route.enabled !== 0 && route.enabled !== false,
+    prompt_template: route.prompt_template || '',
+  }
+}
+
+function emptyPhoneForm(): PhoneForm {
+  return {
+    id: '',
+    phone_number: '+16313491666',
+    display_name: 'Personal forwarding number',
+    default_route_id: 'personal_forwarding_default',
+    enabled: true,
+    notes: '',
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = localStorage.getItem(ADMIN_TOKEN_KEY)
   const response = await fetch(url, {
     ...init,
     headers: {
       Accept: 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
   })
@@ -133,15 +300,26 @@ function App() {
 
   const [apiBase, setApiBase] = useState<string>(resolveApiBase)
   const [apiInput, setApiInput] = useState<string>(resolveApiBase)
+  const [adminToken, setAdminToken] = useState<string>(() => localStorage.getItem(ADMIN_TOKEN_KEY) || '')
   const [statusFilter, setStatusFilter] = useState<string>(DEFAULT_STATUS)
   const [calls, setCalls] = useState<CallSummary[]>([])
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [selectedCallId, setSelectedCallId] = useState<string | null>(parseSelectedCallFromHash)
   const [callDetail, setCallDetail] = useState<CallSummary | null>(null)
+  const [callEvents, setCallEvents] = useState<CallEvent[]>([])
   const [transcript, setTranscript] = useState<TranscriptSegment[]>([])
+  const [partialTranscript, setPartialTranscript] = useState<Record<string, string>>({})
   const [lastSeq, setLastSeq] = useState(0)
   const [isLoadingCalls, setIsLoadingCalls] = useState(false)
   const [isLoadingTranscript, setIsLoadingTranscript] = useState(false)
+  const [activeView, setActiveView] = useState<'calls' | 'settings'>('calls')
+  const [config, setConfig] = useState<ConfigResponse | null>(null)
+  const [configStatus, setConfigStatus] = useState('Not loaded')
+  const [routeForm, setRouteForm] = useState<RouteForm>(emptyRouteForm)
+  const [phoneForm, setPhoneForm] = useState<PhoneForm>(emptyPhoneForm)
+  const [callerGroupForm, setCallerGroupForm] = useState<CallerGroup>({ id: 'default', name: 'Default', description: '' })
+  const [routeVersions, setRouteVersions] = useState<PromptVersion[]>([])
+  const [configInFlight, setConfigInFlight] = useState(false)
   const [listStatus, setListStatus] = useState('Idle')
   const [wsStatus, setWsStatus] = useState('Disconnected')
   const [actionStatus, setActionStatus] = useState<{ text: string; variant?: ToastVariant }>({
@@ -150,9 +328,12 @@ function App() {
   const [detailMessage, setDetailMessage] = useState('Pick a call to see details.')
   const [callSearchTerm, setCallSearchTerm] = useState('')
   const [transcriptSearchTerm, setTranscriptSearchTerm] = useState('')
+  const [transferTarget, setTransferTarget] = useState('')
+  const [promptPatch, setPromptPatch] = useState('')
   const [autoScroll, setAutoScroll] = useState(true)
   const [pendingNewSegments, setPendingNewSegments] = useState(0)
   const [actionInFlight, setActionInFlight] = useState(false)
+  const [promptInFlight, setPromptInFlight] = useState(false)
   const [toast, setToast] = useState<ToastState>(null)
   const [isMobile, setIsMobile] = useState(window.matchMedia('(max-width: 900px)').matches)
   const [mobileView, setMobileView] = useState<'calls' | 'transcript'>(
@@ -184,9 +365,13 @@ function App() {
     (path: string): string => {
       const normalizedPath = path.startsWith('/') ? path : `/${path}`
       const base = (apiBase || window.location.origin).replace(/^http/i, 'ws')
-      return `${base}${normalizedPath}`
+      const url = new URL(`${base}${normalizedPath}`)
+      if (adminToken.trim()) {
+        url.searchParams.set('admin_token', adminToken.trim())
+      }
+      return url.toString()
     },
-    [apiBase]
+    [apiBase, adminToken]
   )
 
   const clearPendingSegments = useCallback(() => {
@@ -265,8 +450,12 @@ function App() {
         throw new Error('Call detail is missing in response.')
       }
       setCallDetail(response.call)
+      setCallEvents(response.events || [])
+      if (response.transcript?.length) {
+        appendSegments(response.transcript)
+      }
     },
-    [apiUrl]
+    [apiUrl, appendSegments]
   )
 
   const loadTranscriptPage = useCallback(
@@ -316,6 +505,9 @@ function App() {
         const segment = message.segment as TranscriptSegment | undefined
         if (!segment) return
         appendSegments([segment])
+        if (segment.speaker) {
+          setPartialTranscript((prev) => ({ ...prev, [segment.speaker || 'speaker']: '' }))
+        }
         setCallDetail((prev) => {
           if (!prev) return prev
           return { ...prev, last_seq: Math.max(prev.last_seq || 0, segment.seq || 0) }
@@ -326,6 +518,13 @@ function App() {
             updated_at: Math.floor(Date.now() / 1000),
           })
         }
+        return
+      }
+
+      if (type === 'transcript.delta') {
+        const speaker = String(message.speaker || 'speaker')
+        const partial = String(message.partial || message.delta || '')
+        setPartialTranscript((prev) => ({ ...prev, [speaker]: partial }))
         return
       }
 
@@ -441,6 +640,9 @@ function App() {
           method: 'POST',
           headers: {
             Accept: 'application/json',
+            ...(localStorage.getItem(ADMIN_TOKEN_KEY)
+              ? { Authorization: `Bearer ${localStorage.getItem(ADMIN_TOKEN_KEY)}` }
+              : {}),
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(payload),
@@ -485,6 +687,169 @@ function App() {
     },
     [actionInFlight, apiUrl, selectedCallId, showToast, updateCallInList]
   )
+
+  const updateRuntimeInstructions = useCallback(async () => {
+    if (!selectedCallId || promptInFlight) return
+    const instructions = promptPatch.trim()
+    if (!instructions) {
+      showToast('Add a prompt patch before sending.', 'warning')
+      return
+    }
+
+    setPromptInFlight(true)
+    try {
+      await fetchJson<{ ok?: boolean }>(apiUrl(`/api/calls/${encodeURIComponent(selectedCallId)}/instructions`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instructions }),
+      })
+      setPromptPatch('')
+      showToast('Runtime instructions sent.', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update instructions.', 'error', 3200)
+    } finally {
+      setPromptInFlight(false)
+    }
+  }, [apiUrl, promptInFlight, promptPatch, selectedCallId, showToast])
+
+  const loadRouteVersions = useCallback(
+    async (routeId: string) => {
+      if (!routeId) {
+        setRouteVersions([])
+        return
+      }
+      const data = await fetchJson<{ items?: PromptVersion[] }>(
+        apiUrl(`/api/prompt-routes/${encodeURIComponent(routeId)}/versions?limit=12`)
+      )
+      setRouteVersions(data.items || [])
+    },
+    [apiUrl]
+  )
+
+  const loadConfig = useCallback(async () => {
+    setConfigStatus('Loading...')
+    try {
+      const data = await fetchJson<ConfigResponse>(apiUrl('/api/config'))
+      setConfig(data)
+      setConfigStatus('Ready')
+      const primaryRoute =
+        data.prompt_routes?.find((route) => route.id === 'personal_forwarding_default') ||
+        data.prompt_routes?.[0]
+      if (primaryRoute) {
+        setRouteForm(routeToForm(primaryRoute))
+        await loadRouteVersions(primaryRoute.id)
+      }
+      const primaryPhone =
+        data.phone_numbers?.find((phone) => phone.phone_number === '+16313491666') ||
+        data.phone_numbers?.[0]
+      if (primaryPhone) {
+        setPhoneForm({
+          id: primaryPhone.id || '',
+          phone_number: primaryPhone.phone_number || '',
+          display_name: primaryPhone.display_name || '',
+          default_route_id: primaryPhone.default_route_id || '',
+          enabled: primaryPhone.enabled !== 0 && primaryPhone.enabled !== false,
+          notes: primaryPhone.notes || '',
+        })
+      }
+    } catch (err) {
+      setConfigStatus('Error')
+      showToast(err instanceof Error ? err.message : 'Failed to load configuration.', 'error', 3600)
+    }
+  }, [apiUrl, loadRouteVersions, showToast])
+
+  const selectRouteForEdit = useCallback(
+    (route: PromptRouteConfig) => {
+      setRouteForm(routeToForm(route))
+      void loadRouteVersions(route.id)
+    },
+    [loadRouteVersions]
+  )
+
+  const selectPhoneForEdit = useCallback((phone: PhoneNumberConfig) => {
+    setPhoneForm({
+      id: phone.id || '',
+      phone_number: phone.phone_number || '',
+      display_name: phone.display_name || '',
+      default_route_id: phone.default_route_id || '',
+      enabled: phone.enabled !== 0 && phone.enabled !== false,
+      notes: phone.notes || '',
+    })
+  }, [])
+
+  const savePhoneNumber = useCallback(async () => {
+    if (configInFlight) return
+    setConfigInFlight(true)
+    try {
+      const existing = config?.phone_numbers?.some((phone) => phone.id === phoneForm.id)
+      await fetchJson<{ ok?: boolean }>(
+        apiUrl(existing && phoneForm.id ? `/api/phone-numbers/${encodeURIComponent(phoneForm.id)}` : '/api/phone-numbers'),
+        {
+          method: existing ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(phoneForm),
+        }
+      )
+      showToast('Phone number saved.', 'success')
+      await loadConfig()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save phone number.', 'error', 3600)
+    } finally {
+      setConfigInFlight(false)
+    }
+  }, [apiUrl, config?.phone_numbers, configInFlight, loadConfig, phoneForm, showToast])
+
+  const saveCallerGroup = useCallback(async () => {
+    if (configInFlight) return
+    if (!callerGroupForm.id.trim() || !callerGroupForm.name.trim()) {
+      showToast('Caller group ID and name are required.', 'warning')
+      return
+    }
+    setConfigInFlight(true)
+    try {
+      await fetchJson<{ ok?: boolean }>(apiUrl('/api/caller-groups'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(callerGroupForm),
+      })
+      showToast('Caller group saved.', 'success')
+      await loadConfig()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save caller group.', 'error', 3600)
+    } finally {
+      setConfigInFlight(false)
+    }
+  }, [apiUrl, callerGroupForm, configInFlight, loadConfig, showToast])
+
+  const savePromptRoute = useCallback(async () => {
+    if (configInFlight) return
+    setConfigInFlight(true)
+    try {
+      const existing = config?.prompt_routes?.some((route) => route.id === routeForm.id)
+      const payload = {
+        ...routeForm,
+        priority: Number(routeForm.priority || 100),
+        called_number: routeForm.called_number.trim() || null,
+        caller_number: routeForm.caller_number.trim() || null,
+        transfer_target_uri: routeForm.transfer_target_uri.trim() || null,
+        caller_group_id: routeForm.caller_group_id.trim() || null,
+      }
+      await fetchJson<{ ok?: boolean }>(
+        apiUrl(existing && routeForm.id ? `/api/prompt-routes/${encodeURIComponent(routeForm.id)}` : '/api/prompt-routes'),
+        {
+          method: existing ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      )
+      showToast('Prompt route saved.', 'success')
+      await loadConfig()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save prompt route.', 'error', 4200)
+    } finally {
+      setConfigInFlight(false)
+    }
+  }, [apiUrl, config?.prompt_routes, configInFlight, loadConfig, routeForm, showToast])
 
   const exportTranscript = useCallback(
     (format: 'json' | 'csv') => {
@@ -602,13 +967,23 @@ function App() {
   }, [loadCalls])
 
   useEffect(() => {
+    void loadConfig()
+  }, [loadConfig])
+
+  useEffect(() => {
     disconnectWebSocket()
 
     if (!selectedCallId) {
       setCallDetail(null)
+      setCallEvents([])
       setTranscript([])
+      setPartialTranscript({})
       setLastSeq(0)
+      setTransferTarget('')
+      setPromptPatch('')
       setPendingNewSegments(0)
+      setTransferTarget('')
+      setPromptPatch('')
       segmentSetRef.current.clear()
       setDetailMessage('Pick a call to see details.')
       return
@@ -621,7 +996,9 @@ function App() {
     let cancelled = false
     setDetailMessage('Loading call details...')
     setCallDetail(null)
+    setCallEvents([])
     setTranscript([])
+    setPartialTranscript({})
     setLastSeq(0)
     setPendingNewSegments(0)
     segmentSetRef.current.clear()
@@ -711,6 +1088,23 @@ function App() {
           </div>
         </div>
         <div className="controls">
+          <div className="view-switch">
+            <button
+              className={`button ghost ${activeView === 'calls' ? 'active' : ''}`}
+              onClick={() => setActiveView('calls')}
+            >
+              Live console
+            </button>
+            <button
+              className={`button ghost ${activeView === 'settings' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveView('settings')
+                void loadConfig()
+              }}
+            >
+              Configuration
+            </button>
+          </div>
           <label className="control">
             <span>API base</span>
             <input
@@ -722,7 +1116,21 @@ function App() {
                 localStorage.setItem(STORAGE_KEY, value)
                 setApiBase(value)
               }}
-              placeholder="https://your-worker.workers.dev"
+              placeholder="Same origin, or https://your-worker.workers.dev"
+            />
+          </label>
+          <label className="control">
+            <span>Admin token</span>
+            <input
+              type="password"
+              value={adminToken}
+              onChange={(event) => {
+                const value = event.target.value
+                setAdminToken(value)
+                if (value) localStorage.setItem(ADMIN_TOKEN_KEY, value)
+                else localStorage.removeItem(ADMIN_TOKEN_KEY)
+              }}
+              placeholder="Required for API + live stream"
             />
           </label>
           <label className="control">
@@ -748,7 +1156,7 @@ function App() {
         </div>
       </header>
 
-      {isMobile && (
+      {isMobile && activeView === 'calls' && (
         <div className="mobile-tabs">
           <button
             className={`button ghost ${mobileView === 'calls' ? 'active' : ''}`}
@@ -765,6 +1173,253 @@ function App() {
         </div>
       )}
 
+      {activeView === 'settings' ? (
+        <main className="settings-layout">
+          <section className="panel settings-panel">
+            <div className="panel-header">
+              <div>
+                <h2>Production routing</h2>
+                <p className="muted">Target architecture: Twilio SIP trunk dials OpenAI SIP; OpenAI calls this Worker webhook.</p>
+              </div>
+              <div className={`status-pill ${configStatus === 'Error' ? 'error' : configStatus === 'Ready' ? 'success' : 'warning'}`}>
+                {configStatus}
+              </div>
+            </div>
+            <div className="settings-grid">
+              <div className="config-card wide">
+                <div className="config-label">Twilio SIP trunk target</div>
+                <code>{config?.ingress?.twilio_target || 'sip:$OPENAI_PROJECT_ID@sip.api.openai.com;transport=tls'}</code>
+                <p className="muted">{config?.ingress?.notes || 'Configure this in Twilio Elastic SIP Trunking, not as a Twilio voice webhook.'}</p>
+              </div>
+              <div className="config-card">
+                <div className="config-label">OpenAI webhook URL</div>
+                <code>{config?.ingress?.openai_webhook_url || `${window.location.origin}/openai/webhook`}</code>
+              </div>
+              <div className="config-card">
+                <div className="config-label">Legacy TwiML bridge</div>
+                <code>{config?.ingress?.legacy_twiml_bridge_url || `${window.location.origin}/twilio/inbound/voice`}</code>
+                <p className="muted">Fallback only. Do not use this for the new inbound SIP trunk flow.</p>
+              </div>
+              <div className="config-card">
+                <div className="config-label">Readiness</div>
+                <div className="readiness-list">
+                  {Object.entries(config?.readiness || {}).map(([key, value]) => (
+                    <span key={key} className={`summary-pill ${value ? 'ok' : 'missing'}`}>
+                      {key.replaceAll('_', ' ')}: {value ? 'set' : 'missing'}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel settings-panel">
+            <div className="panel-header">
+              <div>
+                <h2>Phone numbers</h2>
+                <p className="muted">Register numbers that OpenAI reports in SIP To headers and map them to default routes.</p>
+              </div>
+              <button className="button ghost" onClick={() => setPhoneForm(emptyPhoneForm())}>
+                New number
+              </button>
+            </div>
+            <div className="settings-columns">
+              <div className="config-list">
+                {(config?.phone_numbers || []).map((phone) => (
+                  <button key={phone.id} className="config-row" onClick={() => selectPhoneForEdit(phone)}>
+                    <strong>{phone.phone_number}</strong>
+                    <span>{phone.display_name}</span>
+                    <small>{phone.enabled === 0 || phone.enabled === false ? 'disabled' : 'enabled'} · route {phone.default_route_id || '-'}</small>
+                  </button>
+                ))}
+              </div>
+              <div className="config-form">
+                <label>
+                  <span>ID</span>
+                  <input value={phoneForm.id} onChange={(event) => setPhoneForm((prev) => ({ ...prev, id: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Phone number</span>
+                  <input value={phoneForm.phone_number} onChange={(event) => setPhoneForm((prev) => ({ ...prev, phone_number: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Display name</span>
+                  <input value={phoneForm.display_name} onChange={(event) => setPhoneForm((prev) => ({ ...prev, display_name: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Default route</span>
+                  <select value={phoneForm.default_route_id} onChange={(event) => setPhoneForm((prev) => ({ ...prev, default_route_id: event.target.value }))}>
+                    <option value="">None</option>
+                    {(config?.prompt_routes || []).map((route) => (
+                      <option key={route.id} value={route.id}>
+                        {route.name} ({route.id})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="span-2">
+                  <span>Notes</span>
+                  <textarea value={phoneForm.notes} onChange={(event) => setPhoneForm((prev) => ({ ...prev, notes: event.target.value }))} />
+                </label>
+                <label className="toggle span-2">
+                  <input type="checkbox" checked={phoneForm.enabled} onChange={(event) => setPhoneForm((prev) => ({ ...prev, enabled: event.target.checked }))} />
+                  <span>Enabled</span>
+                </label>
+                <button className="button" disabled={configInFlight} onClick={() => void savePhoneNumber()}>
+                  Save number
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel settings-panel">
+            <div className="panel-header">
+              <div>
+                <h2>Caller groups</h2>
+                <p className="muted">Group callers for route matching and future per-group policies.</p>
+              </div>
+              <button className="button ghost" onClick={() => setCallerGroupForm({ id: '', name: '', description: '' })}>
+                New group
+              </button>
+            </div>
+            <div className="settings-columns">
+              <div className="config-list">
+                {(config?.caller_groups || []).map((group) => (
+                  <button key={group.id} className="config-row" onClick={() => setCallerGroupForm(group)}>
+                    <strong>{group.name}</strong>
+                    <span>{group.id}</span>
+                    <small>{group.description || 'No description'}</small>
+                  </button>
+                ))}
+              </div>
+              <div className="config-form">
+                <label>
+                  <span>Group ID</span>
+                  <input value={callerGroupForm.id} onChange={(event) => setCallerGroupForm((prev) => ({ ...prev, id: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Name</span>
+                  <input value={callerGroupForm.name} onChange={(event) => setCallerGroupForm((prev) => ({ ...prev, name: event.target.value }))} />
+                </label>
+                <label className="span-2">
+                  <span>Description</span>
+                  <textarea value={callerGroupForm.description || ''} onChange={(event) => setCallerGroupForm((prev) => ({ ...prev, description: event.target.value }))} />
+                </label>
+                <button className="button" disabled={configInFlight} onClick={() => void saveCallerGroup()}>
+                  Save group
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel settings-panel route-panel">
+            <div className="panel-header">
+              <div>
+                <h2>Prompt routes</h2>
+                <p className="muted">Routes are selected by called number first, then optional caller number. Each save creates a prompt version.</p>
+              </div>
+              <button className="button ghost" onClick={() => { setRouteForm(emptyRouteForm()); setRouteVersions([]) }}>
+                New route
+              </button>
+            </div>
+            <div className="settings-columns route-columns">
+              <div className="config-list">
+                {(config?.prompt_routes || []).map((route) => (
+                  <button key={route.id} className={`config-row ${routeForm.id === route.id ? 'active' : ''}`} onClick={() => selectRouteForEdit(route)}>
+                    <strong>{route.name}</strong>
+                    <span>{route.called_number || 'global'} {route.caller_number ? `← ${route.caller_number}` : ''}</span>
+                    <small>priority {route.priority ?? 100} · v{route.latest_version || 0} · {route.enabled === 0 || route.enabled === false ? 'disabled' : 'enabled'}</small>
+                  </button>
+                ))}
+              </div>
+              <div className="config-form route-form">
+                <label>
+                  <span>Route ID</span>
+                  <input value={routeForm.id} onChange={(event) => setRouteForm((prev) => ({ ...prev, id: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Name</span>
+                  <input value={routeForm.name} onChange={(event) => setRouteForm((prev) => ({ ...prev, name: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Called number</span>
+                  <input value={routeForm.called_number} onChange={(event) => setRouteForm((prev) => ({ ...prev, called_number: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Caller number override</span>
+                  <input value={routeForm.caller_number} onChange={(event) => setRouteForm((prev) => ({ ...prev, caller_number: event.target.value }))} placeholder="Optional exact caller match" />
+                </label>
+                <label>
+                  <span>Caller group</span>
+                  <select value={routeForm.caller_group_id} onChange={(event) => setRouteForm((prev) => ({ ...prev, caller_group_id: event.target.value }))}>
+                    <option value="">None</option>
+                    {(config?.caller_groups || []).map((group) => (
+                      <option key={group.id} value={group.id}>
+                        {group.name} ({group.id})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>Priority</span>
+                  <input value={routeForm.priority} onChange={(event) => setRouteForm((prev) => ({ ...prev, priority: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Transfer target</span>
+                  <input value={routeForm.transfer_target_uri} onChange={(event) => setRouteForm((prev) => ({ ...prev, transfer_target_uri: event.target.value }))} placeholder="tel:+1... or sip:agent@example.com" />
+                </label>
+                <label>
+                  <span>Model</span>
+                  <input value={routeForm.model} onChange={(event) => setRouteForm((prev) => ({ ...prev, model: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Voice</span>
+                  <input value={routeForm.voice} onChange={(event) => setRouteForm((prev) => ({ ...prev, voice: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Reasoning effort</span>
+                  <input value={routeForm.reasoning_effort} onChange={(event) => setRouteForm((prev) => ({ ...prev, reasoning_effort: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Input transcription</span>
+                  <input value={routeForm.transcription_model} onChange={(event) => setRouteForm((prev) => ({ ...prev, transcription_model: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Transcription delay</span>
+                  <input value={routeForm.transcription_delay} onChange={(event) => setRouteForm((prev) => ({ ...prev, transcription_delay: event.target.value }))} />
+                </label>
+                <label>
+                  <span>Turn detection</span>
+                  <input value={routeForm.turn_detection_type} onChange={(event) => setRouteForm((prev) => ({ ...prev, turn_detection_type: event.target.value }))} />
+                </label>
+                <label className="span-2 prompt-editor">
+                  <span>Prompt instructions</span>
+                  <textarea value={routeForm.prompt_template} onChange={(event) => setRouteForm((prev) => ({ ...prev, prompt_template: event.target.value }))} />
+                </label>
+                <label className="toggle span-2">
+                  <input type="checkbox" checked={routeForm.enabled} onChange={(event) => setRouteForm((prev) => ({ ...prev, enabled: event.target.checked }))} />
+                  <span>Enabled</span>
+                </label>
+                <button className="button" disabled={configInFlight} onClick={() => void savePromptRoute()}>
+                  Save route
+                </button>
+              </div>
+            </div>
+            <div className="version-strip">
+              <strong>Prompt versions</strong>
+              {routeVersions.length ? (
+                routeVersions.map((version) => (
+                  <span key={version.id} className="summary-pill">
+                    v{version.version} · {formatDateTime(version.created_at)} · {version.changed_by || 'system'}
+                  </span>
+                ))
+              ) : (
+                <span className="muted">No versions loaded.</span>
+              )}
+            </div>
+          </section>
+        </main>
+      ) : (
       <main className="layout">
         <section className="panel list-panel">
           <div className="panel-header">
@@ -802,6 +1457,7 @@ function App() {
                 >
                   <span className={`badge ${call.status || 'unknown'}`}>{call.status || 'unknown'}</span>
                   <h3>{trimUri(call.from_uri)}</h3>
+                  <div className="meta-line">To {trimUri(call.to_uri || call.called_number)}</div>
                   <div className="meta-line">Started {formatDateTime(call.started_at)}</div>
                   <div className="meta-line">Updated {formatDateTime(call.updated_at || call.started_at)}</div>
                 </button>
@@ -872,6 +1528,40 @@ function App() {
               <div className="meta-label">Ended</div>
               <div className="meta-value">{formatDateTime(callDetail?.ended_at)}</div>
             </div>
+            <div className="meta-card">
+              <div className="meta-label">Route</div>
+              <div className="meta-value">{callDetail?.route_id || '-'}</div>
+            </div>
+            <div className="meta-card">
+              <div className="meta-label">Prompt version</div>
+              <div className="meta-value">{callDetail?.prompt_version_id || '-'}</div>
+            </div>
+          </div>
+
+          <div className="runtime-panel">
+            <label className="runtime-field transfer-field">
+              <span>Transfer target</span>
+              <input
+                value={transferTarget}
+                onChange={(event) => setTransferTarget(event.target.value)}
+                placeholder="Route default, tel:+14155550123, or sip:user@example.com"
+              />
+            </label>
+            <label className="runtime-field prompt-field">
+              <span>Runtime prompt patch</span>
+              <textarea
+                value={promptPatch}
+                onChange={(event) => setPromptPatch(event.target.value)}
+                placeholder="Add one-call context, e.g. caller is asking about a specific order."
+              />
+            </label>
+            <button
+              className="button"
+              disabled={!selectedCallId || promptInFlight || !promptPatch.trim()}
+              onClick={() => void updateRuntimeInstructions()}
+            >
+              Send prompt
+            </button>
           </div>
 
           <div className="transcript-wrap">
@@ -891,6 +1581,17 @@ function App() {
                   </div>
                 ))
               )}
+              {Object.entries(partialTranscript)
+                .filter(([, text]) => text.trim())
+                .map(([speaker, text]) => (
+                  <div key={`partial-${speaker}`} className={`segment speaker-${speaker} partial`}>
+                    <div className="segment-meta">
+                      <span>{speaker} · live</span>
+                      <span>streaming</span>
+                    </div>
+                    <div className="segment-text">{text}</div>
+                  </div>
+                ))}
             </div>
             {pendingNewSegments > 0 && (
               <button className="button jump-latest" onClick={scrollTranscriptToBottom}>
@@ -898,6 +1599,17 @@ function App() {
               </button>
             )}
           </div>
+
+          {callEvents.length > 0 && (
+            <div className="event-strip">
+              <strong>Events</strong>
+              {callEvents.slice(0, 8).map((event, index) => (
+                <span key={event.event_id || `${event.type}-${index}`} className="summary-pill">
+                  {formatSegmentTime(event.ts)} · {event.type || 'event'} · {event.summary || ''}
+                </span>
+              ))}
+            </div>
+          )}
 
           <div className="panel-footer detail-footer">
             <div className="footer-left">
@@ -932,7 +1644,9 @@ function App() {
                 onClick={() => {
                   const reason = window.prompt('Optional transfer reason:', '')
                   if (reason === null) return
-                  const payload = reason.trim() ? { reason: reason.trim() } : {}
+                  const payload: Record<string, string> = {}
+                  if (reason.trim()) payload.reason = reason.trim()
+                  if (transferTarget.trim()) payload.target_uri = transferTarget.trim()
                   void triggerCallAction('transfer', payload)
                 }}
               >
@@ -966,6 +1680,7 @@ function App() {
           </div>
         </section>
       </main>
+      )}
 
       {toast && <div className={`toast ${toast.variant}`}>{toast.message}</div>}
     </div>

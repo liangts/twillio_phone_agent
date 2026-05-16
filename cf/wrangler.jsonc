@@ -1,0 +1,52 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "call-console-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-05-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "assets": {
+    "directory": "../dashboard/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/ws/*",
+      "/openai/*",
+      "/twilio/*",
+      "/ingest/*",
+      "/internal/*",
+      "/health"
+    ]
+  },
+  "vars": {
+    "OPENAI_MODEL": "gpt-realtime-2",
+    "OPENAI_VOICE": "marin",
+    "TWILIO_INBOUND_PHONE_NUMBER": "+16313491666"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "call_console",
+      "database_id": "4d810d8b-da18-40d2-997b-1301a9c49810",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CALL_ROOM",
+        "class_name": "CallRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_classes": ["CallRoom"]
+    }
+  ]
+}

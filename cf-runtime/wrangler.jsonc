@@ -1,0 +1,45 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "twilio-phone-agent-runtime",
+  "main": "src/index.js",
+  "compatibility_date": "2026-05-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    {
+      "pattern": "sbphone.liangts.com",
+      "custom_domain": true
+    }
+  ],
+  "containers": [
+    {
+      "class_name": "PhoneAgentRuntime",
+      "image": "../Dockerfile",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PHONE_AGENT_RUNTIME",
+        "class_name": "PhoneAgentRuntime"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PhoneAgentRuntime"]
+    }
+  ],
+  "secrets": {
+    "required": [
+      "OPENAI_API_KEY",
+      "OPENAI_WEBHOOK_SECRET",
+      "CF_INGEST_BASE_URL",
+      "CF_INGEST_TOKEN"
+    ]
+  }
+}

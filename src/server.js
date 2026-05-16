@@ -1234,6 +1234,14 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok' });
 });
 
+app.all('/twilio/inbound/voice', express.urlencoded({ extended: false }), (_req, res) => {
+  if (!OPENAI_SIP_URI) {
+    return res.status(503).type('text/plain').send('OPENAI_SIP_URI is not configured.');
+  }
+
+  return res.type('text/xml').send(buildOutboundTwiml(OPENAI_SIP_URI));
+});
+
 const controlJsonParser = express.json({ type: 'application/json' });
 
 app.post(
